@@ -1,0 +1,46 @@
+[project]
+name = "bub-server"
+version = "0.1.0"
+description = "A Bub plugin for multi-user access via HTTP API."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "bub",
+]
+
+[project.entry-points.bub]
+server = "bub_server.plugin:ServerPlugin"
+
+[build-system]
+requires = ["hatchling>=1.26.0"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bub_server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
