@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+
+# OS and editor files
+.DS_Store
+*.swp

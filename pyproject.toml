@@ -1,15 +1,19 @@
 [project]
-name = "bub-server"
+name = "bub-http-server"
 version = "0.1.0"
-description = "A Bub plugin for multi-user access via HTTP API."
+description = "A minimal HTTP and SSE interface for Bub."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "bub",
+    "aiohttp>=3.13.3",
+    "bub>=0.4.2",
 ]
 
-[project.entry-points.bub]
-server = "bub_server.plugin:ServerPlugin"
+[tool.uv.sources]
+bub = { path = "../bub", editable = true }
+
+[project.entry-points."bub"]
+http = "bub_http_server.plugin:HttpServerPlugin"
 
 [build-system]
 requires = ["hatchling>=1.26.0"]
@@ -17,15 +21,24 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "mypy>=1.15.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=1.0.0",
+    "ruff>=0.11.5",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/bub_server"]
+packages = ["src/bub_http_server"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+files = ["src"]
+check_untyped_defs = true
+ignore_missing_imports = true
+no_implicit_optional = true
+warn_return_any = true
 
 [tool.ruff]
 target-version = "py312"

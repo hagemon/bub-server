@@ -1,204 +1,174 @@
-# bub-server
+# bub-http-server
 
-`bub-server` is a Bub plugin for multi-user access via HTTP API.
+[中文](README.zh-CN.md)
 
-## Install
+`bub-http-server` is a minimal HTTP/SSE provider that runs Bub with an isolated Tape and workspace for each session.
 
-For a local checkout:
+## Configuration and startup
 
-```bash
-uv run pip install -e /path/to/bub-server
-```
-
-Run this in the same Python environment where `bub` is installed.
-
-From GitHub:
-
-```bash
-bub install hagemon/bub-server
-```
-
-## Run
-
-If Bub and the plugin are installed in the active environment:
-
-```bash
-bub gateway --enable-channel server
-```
-
-If you want to choose the port explicitly for one run:
-
-```bash
-BUB_SERVER_PORT=9000 bub gateway --enable-channel server
-```
-
-If you also want to choose the session workspace root explicitly for one run:
-
-```bash
-BUB_SERVER_PORT=9000 \
-BUB_SERVER_WORKSPACE_ROOT=/data/bub/workspaces \
-bub gateway --enable-channel server
-```
-
-If you use Bub's managed plugin project directly:
-
-```bash
-uv run --project ~/.bub/bub-project bub gateway --enable-channel server
-```
-
-With an explicit port:
-
-```bash
-BUB_SERVER_PORT=9000 uv run --project ~/.bub/bub-project bub gateway --enable-channel server
-```
-
-Here `~/.bub/bub-project` is Bub's managed plugin project.
-When you run `bub install ...`, Bub stores plugin dependencies in that uv project.
-Using `uv run --project ~/.bub/bub-project ...` is the most explicit way to run Bub with exactly that managed plugin environment.
-
-`bub gateway` does not currently provide a dedicated `--port` option for `bub-server`.
-Use `BUB_SERVER_PORT=...` for an explicit one-off run, or set `server.port` in config for a persistent default.
-
-`bub --workspace ... gateway` controls Bub's own runtime workspace.
-It does not replace `bub-server`'s per-user session workspace root.
-For HTTP sessions, use `BUB_SERVER_WORKSPACE_ROOT` or `server.workspace_root`.
-
-`tenant_id` is optional on requests. When provided, it must be equal to `user_id`.
-
-## Configuration
-
-By default the server listens on `127.0.0.1:8080`.
-By default session workspaces are stored under `~/.bub/server/workspaces/<user_id>/<session_id>`.
-
-You can change the port in config:
+`~/.bub/config.yml`:
 
 ```yaml
-server:
+http-server:
+  enabled: true
   host: 127.0.0.1
-  port: 9000
-  request_timeout_seconds: 300
-  workspace_root: /data/bub/workspaces
+  port: 8080
+  api-key: change-me              # Optional; authentication is disabled when omitted.
+  request-timeout-seconds: 300
+  workspace-root: ~/.bub/http-server-workspace
+  max-upload-bytes: 33554432
+  max-files-per-upload: 8
 ```
 
-Or with environment variables:
-
 ```bash
-export BUB_SERVER_HOST=127.0.0.1
-export BUB_SERVER_PORT=9000
-export BUB_SERVER_WORKSPACE_ROOT=/data/bub/workspaces
-bub gateway --enable-channel server
+uv run bub gateway --enable-channel http
 ```
 
-The default port is still `8080` if you do not set one.
-The default workspace root is still `~/.bub/server/workspaces` if you do not set one.
-
-## API
-
-### Health Check
+Environment variables override the YAML values:
 
 ```bash
-curl http://127.0.0.1:9000/healthz
+HTTP_SERVER_ENABLED=true \
+HTTP_SERVER_HOST=127.0.0.1 \
+HTTP_SERVER_PORT=8080 \
+HTTP_SERVER_API_KEY=change-me \
+HTTP_SERVER_REQUEST_TIMEOUT_SECONDS=300 \
+HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
+HTTP_SERVER_MAX_UPLOAD_BYTES=33554432 \
+HTTP_SERVER_MAX_FILES_PER_UPLOAD=8 \
+uv run bub gateway --enable-channel http
 ```
 
-### Create A Session
+## Single-user API
+
+### Health
 
 ```bash
-curl -X POST http://127.0.0.1:9000/v1/sessions \
+curl http://127.0.0.1:8080/healthz
+```
+
+<details>
+<summary>Expected response</summary>
+
+```json
+{"status":"ok"}
+```
+
+</details>
+
+### Upload files
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/files \
+  -H 'Authorization: Bearer change-me' \
+  -F 'file=@./notes.txt'
+```
+
+<details>
+<summary>Expected response</summary>
+
+```json
+{
+  "session_id": "{session_id}",
+  "files": [
+    {
+      "file_id": "file_0123456789abcdef0123456789abcdef",
+      "filename": "notes.txt",
+      "mime_type": "text/plain",
+      "size": 42,
+      "path": "attachments/file_0123456789abcdef0123456789abcdef/notes.txt"
+    }
+  ]
+}
+```
+
+</details>
+
+### Send a message
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
+  -H 'Authorization: Bearer change-me' \
   -H 'Content-Type: application/json' \
-  -d '{
-    "user_id": "demo-user",
-    "session_id": "demo-session"
-  }'
+  -d '{"content":"Summarize the attachment","file_ids":["file_0123456789abcdef0123456789abcdef"],"stream":false}'
 ```
 
-### Send A Message
+<details>
+<summary>Expected response</summary>
 
-If the session does not exist yet, `bub-server` creates it automatically.
-By default this endpoint streams SSE.
-Set `"stream": false` if you want a single JSON response instead.
+```json
+{
+  "session_id": "{session_id}",
+  "content": "The attachment contains ...",
+  "kind": "normal",
+  "tool_calls": [],
+  "tool_results": [],
+  "usage": {"total_tokens": 120}
+}
+```
+
+</details>
+
+### Stream a message
 
 ```bash
-curl -X POST http://127.0.0.1:9000/v1/sessions/demo-session/messages \
+curl -N -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
+  -H 'Authorization: Bearer change-me' \
   -H 'Content-Type: application/json' \
-  -d '{
-    "user_id": "demo-user",
-    "content": "Explain this repository in one paragraph.",
-    "stream": false
-  }'
+  -d '{"content":"Hello","stream":true}'
 ```
 
-### Stream A Message
-
-This is the default behavior.
-Use `curl -N` so the terminal does not buffer SSE output.
-
-```bash
-curl -N -X POST http://127.0.0.1:9000/v1/sessions/demo-session/messages \
-  -H 'Accept: text/event-stream' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "user_id": "demo-user",
-    "content": "Explain this repository in one paragraph."
-  }'
-```
-
-Typical frames look like:
+<details>
+<summary>Expected response</summary>
 
 ```text
-data: {"type":"response.started","session_id":"demo-session","session_created":false}
+data: {"type":"response.started","request_id":"...","session_id":"{session_id}"}
 
 data: {"type":"response.output_text.delta","delta":"Hello"}
 
-data: {"type":"response.tool_call","index":0,"call":{...}}
-
-data: {"type":"response.tool_result","index":0,"result":{...}}
-
-data: {"type":"response.completed","content":"Hello","kind":"normal","ok":true}
+data: {"type":"response.completed","request_id":"...","session_id":"{session_id}","content":"Hello ...","kind":"normal","tool_calls":[],"tool_results":[],"usage":{"total_tokens":20},"ok":true}
 
 data: [DONE]
 ```
 
-### Upload A File
+</details>
 
-This endpoint also auto-creates the session if needed.
-
-```bash
-curl -X POST http://127.0.0.1:9000/v1/sessions/demo-session/files \
-  -F user_id=demo-user \
-  -F file=@/path/to/image.png
-```
-
-### Send A Message With Uploaded Files
+### Delete a session
 
 ```bash
-curl -X POST http://127.0.0.1:9000/v1/sessions/demo-session/messages \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "user_id": "demo-user",
-    "content": "Describe the uploaded file.",
-    "file_ids": ["<file-id-from-upload-response>"]
-  }'
+curl -X DELETE http://127.0.0.1:8080/v1/sessions/{session_id} \
+  -H 'Authorization: Bearer change-me'
 ```
 
-### Delete A Session
+<details>
+<summary>Expected response</summary>
+
+```json
+{"session_id":"{session_id}","deleted":true}
+```
+
+</details>
+
+## Testing
+
+Run the unit tests without starting the server:
 
 ```bash
-curl -X DELETE 'http://127.0.0.1:9000/v1/sessions/demo-session?user_id=demo-user'
+uv run pytest tests/test_http_server.py
 ```
 
-## Session Behavior
+The E2E test requires an already-running server on the same filesystem. It:
 
-- `POST /v1/sessions/{session_id}/messages` auto-creates the session if it does not exist yet.
-- The current workspace path is derived from `workspace_root`, `user_id`, and `session_id`.
-- The default layout is `<workspace_root>/<user_id>/<session_id>`.
-- `POST /v1/sessions/{session_id}/messages` streams SSE by default.
-- Set `stream=false` to get a single JSON response with `content`, `tool_calls`, `tool_results`, and `usage`.
-- `DELETE /v1/sessions/{session_id}` deletes the stored session metadata and workspace.
-- There is currently no separate API for interrupting an in-flight request.
+1. Sends a message to a new session and checks the response.
+2. Uploads the DOCX and XLSX fixtures and verifies their copies in the session workspace.
+3. Continues the session and checks that Bub can list both filenames without reading their contents.
+4. Deletes the session and verifies that its workspace is removed.
 
-## Current File Support
+```bash
+RUN_HTTP_SERVER_E2E=1 \
+HTTP_SERVER_E2E_BASE_URL=http://127.0.0.1:8080 \
+HTTP_SERVER_API_KEY=change-me \
+HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
+uv run pytest tests/test_e2e.py -v
+```
 
-- Plain text messages work out of the box.
-- Images fall back to Bub's built-in multimodal behavior.
-- Text-like files such as `.txt`, `.md`, `.json`, `.csv`, and `text/*` are inlined locally.
-- Additional adapter-based file handling is planned for a later version.
+Omit `HTTP_SERVER_API_KEY` when authentication is disabled. `HTTP_SERVER_WORKSPACE_ROOT` must match the root used by the running server.
