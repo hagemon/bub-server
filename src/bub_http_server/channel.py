@@ -9,6 +9,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
 
 from aiohttp import web
 from aiohttp.multipart import BodyPartReader
@@ -21,8 +22,17 @@ from bub.streaming import StreamEvent
 from bub.turn import TurnResult
 from loguru import logger
 
+from .artifacts import ArtifactNotFound, LocalArtifactRepository, OutputFileState, PublishedArtifact
+from .scope import (
+    DEFAULT_USER_ID,
+    USER_ID_HEADER,
+    HttpSessionScope,
+    InvalidSessionId,
+    InvalidUserId,
+    validate_session_id,
+)
 from .settings import HttpServerSettings
-from .workspace import FileNotFoundInSession, HttpWorkspace, InvalidSessionId, StoredFile, validate_session_id
+from .workspace import FileNotFoundInSession, HttpWorkspace, StoredFile
 
 if TYPE_CHECKING:
     from bub.framework import BubFramework
@@ -33,6 +43,7 @@ class PendingRequest:
     mode: Literal["json", "sse"]
     stream_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     final_stream_event: dict[str, Any] | None = None
+    artifacts: list[PublishedArtifact] | None = None
 
 
 class SessionLocks:
@@ -72,6 +83,7 @@ class HttpChannel(Channel):
         framework: BubFramework,
         settings: HttpServerSettings,
         workspace: HttpWorkspace,
+        artifacts: LocalArtifactRepository,
     ) -> None:
         # HTTP requests need to await their own TurnResult, so they invoke Bub's
         # public turn API directly instead of entering ChannelManager's async inbox.
@@ -79,6 +91,7 @@ class HttpChannel(Channel):
         self._framework = framework
         self._settings = settings
         self._workspace = workspace
+        self._artifacts = artifacts
         self._pending_requests: dict[str, PendingRequest] = {}
         self._session_locks = SessionLocks()
         self._runner: web.AppRunner | None = None
@@ -132,7 +145,15 @@ class HttpChannel(Channel):
             [
                 web.get("/healthz", self._healthz),
                 web.post("/v1/sessions/{session_id}/files", self._upload_files),
+                web.get(
+                    "/v1/sessions/{session_id}/files/{file_id}/download",
+                    self._download_file,
+                ),
                 web.post("/v1/sessions/{session_id}/messages", self._post_message),
+                web.get(
+                    "/v1/sessions/{session_id}/artifacts/{artifact_id}/download",
+                    self._download_artifact,
+                ),
                 web.delete("/v1/sessions/{session_id}", self._reset_session),
             ]
         )
@@ -165,7 +186,7 @@ class HttpChannel(Channel):
 
     async def _post_message(self, request: web.Request) -> web.StreamResponse | web.Response:
         payload = await self._read_json(request)
-        public_session_id = _public_session_id(request)
+        scope = _request_scope(request, self._settings.default_user_id)
         content = _optional_string(payload, "content") or _optional_string(payload, "message")
         if content is None:
             raise web.HTTPBadRequest(text="'content' is required")
@@ -174,21 +195,21 @@ class HttpChannel(Channel):
 
         file_ids = _file_ids(payload)
         stream = _optional_bool(payload, "stream")
-        session_id = _native_session_id(public_session_id)
-        async with self._session_locks.acquire(session_id):
-            files = self._resolve_files(public_session_id, file_ids)
-            inbound = _inbound_message(public_session_id, _content_with_files(content, files))
-            inbound.media = _image_media(files, self._workspace.session_path(public_session_id))
+        async with self._session_locks.acquire(scope.native_session_id):
+            files = self._resolve_files(scope, file_ids)
+            inbound = _inbound_message(scope, _content_with_files(content, files))
+            inbound.media = _image_media(files, self._workspace.session_path(scope))
+            output_snapshot = self._artifacts.snapshot(self._workspace.session_path(scope))
             if stream is False:
-                return await self._json_response(inbound)
-            return await self._sse_response(request, inbound)
+                return await self._json_response(scope, inbound, output_snapshot)
+            return await self._sse_response(request, scope, inbound, output_snapshot)
 
     async def _upload_files(self, request: web.Request) -> web.Response:
-        public_session_id = _public_session_id(request)
+        scope = _request_scope(request, self._settings.default_user_id)
         if not request.content_type.startswith("multipart/"):
             raise web.HTTPUnsupportedMediaType(text="Expected multipart/form-data")
 
-        async with self._session_locks.acquire(_native_session_id(public_session_id)):
+        async with self._session_locks.acquire(scope.native_session_id):
             try:
                 reader = await request.multipart()
             except ValueError as exc:
@@ -207,7 +228,7 @@ class HttpChannel(Channel):
                             actual_size=len(staged) + 1,
                             text="Too many files",
                         )
-                    incoming = self._workspace.incoming_path(public_session_id)
+                    incoming = self._workspace.incoming_path(scope)
                     incoming_paths.append(incoming)
                     file_size = 0
                     with incoming.open("xb") as output:
@@ -233,7 +254,7 @@ class HttpChannel(Channel):
                     raise web.HTTPBadRequest(text="At least one file is required")
                 uploaded = [
                     self._workspace.store(
-                        public_session_id,
+                        scope,
                         incoming_path=incoming,
                         filename=filename,
                         mime_type=mime_type,
@@ -247,29 +268,64 @@ class HttpChannel(Channel):
 
             return web.json_response(
                 {
-                    "session_id": public_session_id,
+                    "session_id": scope.session_id,
                     "files": [item.public_dict() for item in uploaded],
                 },
                 status=201,
             )
 
-    async def _reset_session(self, request: web.Request) -> web.Response:
-        public_session_id = _public_session_id(request)
-        session_id = _native_session_id(public_session_id)
-        async with self._session_locks.acquire(session_id):
-            await self._run_json_turn(_inbound_message(public_session_id, ",quit"))
-            await self._run_json_turn(_inbound_message(public_session_id, ",tape.reset"))
-            self._workspace.delete_session(public_session_id)
-        return web.json_response({"session_id": public_session_id, "deleted": True})
+    async def _download_file(self, request: web.Request) -> web.StreamResponse:
+        scope = _request_scope(request, self._settings.default_user_id)
+        files = self._resolve_files(scope, [request.match_info["file_id"]])
+        stored = files[0]
+        return web.FileResponse(
+            self._workspace.session_path(scope) / stored.path,
+            headers={
+                "Content-Type": stored.mime_type,
+                "Content-Disposition": _content_disposition(stored.filename),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
-    def _resolve_files(self, session_id: str, file_ids: list[str]) -> list[StoredFile]:
+    async def _download_artifact(self, request: web.Request) -> web.StreamResponse:
+        scope = _request_scope(request, self._settings.default_user_id)
         try:
-            return self._workspace.get_files(session_id, file_ids)
+            artifact = self._artifacts.get(scope, request.match_info["artifact_id"])
+        except ArtifactNotFound as exc:
+            raise web.HTTPNotFound(text="Artifact not found in session") from exc
+
+        return web.FileResponse(
+            artifact.content_path,
+            headers={
+                "Content-Type": artifact.metadata.mime_type,
+                "Content-Disposition": _content_disposition(artifact.metadata.name),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def _reset_session(self, request: web.Request) -> web.Response:
+        scope = _request_scope(request, self._settings.default_user_id)
+        async with self._session_locks.acquire(scope.native_session_id):
+            await self._run_json_turn(_inbound_message(scope, ",quit"))
+            await self._run_json_turn(_inbound_message(scope, ",tape.reset"))
+            self._workspace.delete_session(scope)
+            self._artifacts.delete_session(scope)
+        return web.json_response({"session_id": scope.session_id, "deleted": True})
+
+    def _resolve_files(self, scope: HttpSessionScope, file_ids: list[str]) -> list[StoredFile]:
+        try:
+            return self._workspace.get_files(scope, file_ids)
         except FileNotFoundInSession as exc:
             raise web.HTTPNotFound(text=f"File not found in session: {exc.args[0]}") from exc
 
-    async def _json_response(self, inbound: ChannelMessage) -> web.Response:
+    async def _json_response(
+        self,
+        scope: HttpSessionScope,
+        inbound: ChannelMessage,
+        output_snapshot: dict[str, OutputFileState],
+    ) -> web.Response:
         result, pending = await self._run_json_turn(inbound)
+        pending.artifacts = self._publish_outputs(scope, output_snapshot)
         return web.json_response(_result_payload(inbound, result, pending))
 
     async def _run_json_turn(self, inbound: ChannelMessage) -> tuple[TurnResult, PendingRequest]:
@@ -290,7 +346,13 @@ class HttpChannel(Channel):
             self._pending_requests.pop(inbound.chat_id, None)
         return result, pending
 
-    async def _sse_response(self, request: web.Request, inbound: ChannelMessage) -> web.StreamResponse:
+    async def _sse_response(
+        self,
+        request: web.Request,
+        scope: HttpSessionScope,
+        inbound: ChannelMessage,
+        output_snapshot: dict[str, OutputFileState],
+    ) -> web.StreamResponse:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=64)
         pending = PendingRequest(mode="sse", stream_queue=queue)
         self._pending_requests[inbound.chat_id] = pending
@@ -319,6 +381,7 @@ class HttpChannel(Channel):
                 await self._write_sse(response, payload)
 
             result = await task
+            pending.artifacts = self._publish_outputs(scope, output_snapshot)
             await self._write_sse(response, _completed_payload(inbound, result, pending))
         except ConnectionResetError:
             logger.info("http_server.client disconnected session_id={}", inbound.session_id)
@@ -340,6 +403,19 @@ class HttpChannel(Channel):
             self._pending_requests.pop(inbound.chat_id, None)
             await self._write_done(response)
         return response
+
+    def _publish_outputs(
+        self,
+        scope: HttpSessionScope,
+        output_snapshot: dict[str, OutputFileState],
+    ) -> list[PublishedArtifact]:
+        return self._artifacts.publish_changes(
+            scope,
+            self._workspace.session_path(scope),
+            output_snapshot,
+            max_files=self._settings.max_artifacts_per_response,
+            max_bytes=self._settings.max_artifact_bytes,
+        )
 
     async def _run_turn_and_signal(
         self,
@@ -395,13 +471,17 @@ def _public_session_id(request: web.Request) -> str:
     return session_id
 
 
-def _native_session_id(session_id: str) -> str:
-    return f"http:{session_id}"
+def _request_scope(request: web.Request, default_user_id: str = DEFAULT_USER_ID) -> HttpSessionScope:
+    user_id = request.headers.get(USER_ID_HEADER, default_user_id)
+    try:
+        return HttpSessionScope.for_user(user_id, _public_session_id(request))
+    except InvalidUserId as exc:
+        raise web.HTTPBadRequest(text="Invalid user id") from exc
 
 
-def _inbound_message(session_id: str, content: str) -> ChannelMessage:
+def _inbound_message(scope: HttpSessionScope, content: str) -> ChannelMessage:
     message = ChannelMessage(
-        session_id=_native_session_id(session_id),
+        session_id=scope.native_session_id,
         channel="http",
         chat_id=uuid.uuid4().hex,
         content=content,
@@ -414,7 +494,7 @@ def _inbound_message(session_id: str, content: str) -> ChannelMessage:
 
 
 def _public_id(session_id: str) -> str:
-    return session_id.removeprefix("http:")
+    return HttpSessionScope.from_native_session_id(session_id).session_id
 
 
 def _optional_string(values: Mapping[str, Any], key: str) -> str | None:
@@ -488,6 +568,7 @@ def _result_payload(inbound: ChannelMessage, result: TurnResult, pending: Pendin
         "tool_calls": final.get("tool_calls", []),
         "tool_results": final.get("tool_results", []),
         "usage": final.get("usage"),
+        "artifacts": [item.public_dict(_public_id(inbound.session_id)) for item in pending.artifacts or []],
     }
 
 
@@ -524,6 +605,11 @@ def _error_message(error: Exception) -> str:
         return str(error.message)
     logger.exception("http_server.streaming turn failed")
     return "Bub request failed"
+
+
+def _content_disposition(filename: str) -> str:
+    fallback = "".join(char if char.isascii() and char.isalnum() else "_" for char in filename) or "download"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename)}"
 
 
 def _http_error(error: BubError) -> web.HTTPException:

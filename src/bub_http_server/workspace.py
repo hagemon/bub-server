@@ -10,12 +10,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote
 
-SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+from .scope import HttpSessionScope
+
 FILE_ID_PATTERN = re.compile(r"^file_[0-9a-f]{32}$")
-
-
-class InvalidSessionId(ValueError):
-    pass
 
 
 class FileNotFoundInSession(FileNotFoundError):
@@ -42,26 +39,25 @@ class StoredFile:
 
 
 class HttpWorkspace:
-    """Own the per-session files received through HTTP."""
+    """Own the per-user, per-session files received through HTTP."""
 
     def __init__(self, root: Path) -> None:
         self.root = root.expanduser().resolve()
 
-    def session_path(self, session_id: str, *, create: bool = True) -> Path:
-        validate_session_id(session_id)
-        path = self.root / session_id
+    def session_path(self, scope: HttpSessionScope, *, create: bool = True) -> Path:
+        path = self.root / scope.user_key / scope.session_id if scope.user_key else self.root / scope.session_id
         if create:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def incoming_path(self, session_id: str) -> Path:
-        directory = self.session_path(session_id) / ".incoming"
+    def incoming_path(self, scope: HttpSessionScope) -> Path:
+        directory = self.session_path(scope) / ".incoming"
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"{uuid.uuid4().hex}.part"
 
     def store(
         self,
-        session_id: str,
+        scope: HttpSessionScope,
         *,
         incoming_path: Path,
         filename: str,
@@ -71,7 +67,7 @@ class HttpWorkspace:
         file_id = f"file_{uuid.uuid4().hex}"
         safe_filename = _safe_filename(filename)
         relative_path = Path("attachments") / file_id / safe_filename
-        destination = self.session_path(session_id) / relative_path
+        destination = self.session_path(scope) / relative_path
         destination.parent.mkdir(parents=True)
         os.replace(incoming_path, destination)
 
@@ -87,8 +83,8 @@ class HttpWorkspace:
         metadata_path.write_text(json.dumps(asdict(stored), ensure_ascii=False), encoding="utf-8")
         return stored
 
-    def get_files(self, session_id: str, file_ids: list[str]) -> list[StoredFile]:
-        session_path = self.session_path(session_id)
+    def get_files(self, scope: HttpSessionScope, file_ids: list[str]) -> list[StoredFile]:
+        session_path = self.session_path(scope)
         files: list[StoredFile] = []
         for file_id in file_ids:
             if not FILE_ID_PATTERN.fullmatch(file_id):
@@ -113,15 +109,10 @@ class HttpWorkspace:
             files.append(stored)
         return files
 
-    def delete_session(self, session_id: str) -> None:
-        path = self.session_path(session_id, create=False)
+    def delete_session(self, scope: HttpSessionScope) -> None:
+        path = self.session_path(scope, create=False)
         if path.exists():
             shutil.rmtree(path)
-
-
-def validate_session_id(session_id: str) -> None:
-    if session_id in {".", ".."} or SESSION_ID_PATTERN.fullmatch(session_id) is None:
-        raise InvalidSessionId(session_id)
 
 
 def _safe_filename(filename: str) -> str:

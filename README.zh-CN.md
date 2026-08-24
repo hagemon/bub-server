@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-`bub-http-server` 是一个最小化的 HTTP/SSE provider，为每个 session 运行拥有独立 Tape 和 workspace 的 Bub。
+`bub-http-server` 是一个最小化的 HTTP/SSE provider，为每个用户 session 运行拥有独立 Tape 和 workspace 的 Bub。
 
 ## 配置与启动
 
@@ -14,10 +14,14 @@ http-server:
   host: 127.0.0.1
   port: 8080
   api-key: change-me              # 可选；省略时不校验身份。
+  default-user-id: default        # 未传 X-Bub-User-ID 时使用。
   request-timeout-seconds: 300
   workspace-root: ~/.bub/http-server-workspace
+  artifact-root: ~/.bub/http-server-artifacts
   max-upload-bytes: 33554432
   max-files-per-upload: 8
+  max-artifact-bytes: 67108864
+  max-artifacts-per-response: 20
 ```
 
 ```bash
@@ -31,14 +35,20 @@ HTTP_SERVER_ENABLED=true \
 HTTP_SERVER_HOST=127.0.0.1 \
 HTTP_SERVER_PORT=8080 \
 HTTP_SERVER_API_KEY=change-me \
+HTTP_SERVER_DEFAULT_USER_ID=default \
 HTTP_SERVER_REQUEST_TIMEOUT_SECONDS=300 \
 HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
+HTTP_SERVER_ARTIFACT_ROOT=~/.bub/http-server-artifacts \
 HTTP_SERVER_MAX_UPLOAD_BYTES=33554432 \
 HTTP_SERVER_MAX_FILES_PER_UPLOAD=8 \
+HTTP_SERVER_MAX_ARTIFACT_BYTES=67108864 \
+HTTP_SERVER_MAX_ARTIFACTS_PER_RESPONSE=20 \
 uv run bub gateway --enable-channel http
 ```
 
-## 单用户 API
+## API
+
+通过 `X-Bub-User-ID` 传递用户命名空间；没有该 Header 时使用兼容原有行为的 `default` 用户。该 Header 只用于隔离 session、Tape 和 workspace，配置的 API key 仍然是服务唯一的管理员 key。
 
 ### 健康检查
 
@@ -60,6 +70,7 @@ curl http://127.0.0.1:8080/healthz
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/files \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -F 'file=@./notes.txt'
 ```
 
@@ -83,11 +94,21 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/files \
 
 </details>
 
+上传文件可通过 session 范围内的文件 ID 下载：
+
+```bash
+curl http://127.0.0.1:8080/v1/sessions/{session_id}/files/{file_id}/download \
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
+  --output ./file
+```
+
 ### 发送消息
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -H 'Content-Type: application/json' \
   -d '{"content":"总结附件","file_ids":["file_0123456789abcdef0123456789abcdef"],"stream":false}'
 ```
@@ -102,7 +123,8 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   "kind": "normal",
   "tool_calls": [],
   "tool_results": [],
-  "usage": {"total_tokens": 120}
+  "usage": {"total_tokens": 120},
+  "artifacts": []
 }
 ```
 
@@ -113,6 +135,7 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
 ```bash
 curl -N -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -H 'Content-Type: application/json' \
   -d '{"content":"你好","stream":true}'
 ```
@@ -125,18 +148,30 @@ data: {"type":"response.started","request_id":"...","session_id":"{session_id}"}
 
 data: {"type":"response.output_text.delta","delta":"你好"}
 
-data: {"type":"response.completed","request_id":"...","session_id":"{session_id}","content":"你好……","kind":"normal","tool_calls":[],"tool_results":[],"usage":{"total_tokens":20},"ok":true}
+data: {"type":"response.completed","request_id":"...","session_id":"{session_id}","content":"你好……","kind":"normal","tool_calls":[],"tool_results":[],"usage":{"total_tokens":20},"artifacts":[],"ok":true}
 
 data: [DONE]
 ```
 
 </details>
 
+需要交付给用户的生成文件应保存到 session workspace 的 `outputs/` 目录。请求完成后，新增或修改的文件会作为 `artifacts` 返回；源文件继续保留在 workspace 中，可在后续对话中读取和修改。
+
+### 下载生成文件
+
+```bash
+curl http://127.0.0.1:8080/v1/sessions/{session_id}/artifacts/{artifact_id}/download \
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
+  --output ./artifact
+```
+
 ### 删除 session
 
 ```bash
 curl -X DELETE http://127.0.0.1:8080/v1/sessions/{session_id} \
-  -H 'Authorization: Bearer change-me'
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}'
 ```
 
 <details>
@@ -158,17 +193,19 @@ uv run pytest tests/test_http_server.py
 
 E2E 测试要求服务已经启动，并且测试进程与服务共享文件系统。测试流程为：
 
-1. 向新 session 发送消息并检查响应。
-2. 上传 DOCX 和 XLSX fixture，检查它们已复制到该 session 的 workspace。
-3. 继续该 session，让 Bub 在不读取文件内容的情况下列出文件名，并检查回答包含两个文件。
-4. 删除 session，并检查对应 workspace 已被删除。
+1. 以 Alice 身份向新 session 发送消息并检查响应。
+2. 以 Alice 身份上传 DOCX 和 XLSX fixture，并检查它们已复制到她的 workspace。
+3. 在相同公开 session ID 下检查 Bob 无法看到 Alice 的文件。
+4. 检查 Alice 可以从自己的 workspace 列出两个文件名。
+5. 删除 Alice 的 session，并检查只有她的 workspace 被删除。
+6. 在独立 session 中让 Alice 生成文本 artifact，下载并校验内容。
+7. 检查 Bob 无法下载 Alice 生成的 artifact。
 
 ```bash
-RUN_HTTP_SERVER_E2E=1 \
 HTTP_SERVER_E2E_BASE_URL=http://127.0.0.1:8080 \
 HTTP_SERVER_API_KEY=change-me \
 HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
-uv run pytest tests/test_e2e.py -v
+./tests/e2e_script.sh
 ```
 
-服务未启用鉴权时可以省略 `HTTP_SERVER_API_KEY`。`HTTP_SERVER_WORKSPACE_ROOT` 必须与运行中的服务保持一致。
+所有变量均可省略。服务未启用鉴权时可以省略 `HTTP_SERVER_API_KEY`；`HTTP_SERVER_WORKSPACE_ROOT` 必须与运行中的服务保持一致。额外参数会继续传给 pytest。

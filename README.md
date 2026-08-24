@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-`bub-http-server` is a minimal HTTP/SSE provider that runs Bub with an isolated Tape and workspace for each session.
+`bub-http-server` is a minimal HTTP/SSE provider that runs Bub with an isolated Tape and workspace for each user session.
 
 ## Configuration and startup
 
@@ -14,10 +14,14 @@ http-server:
   host: 127.0.0.1
   port: 8080
   api-key: change-me              # Optional; authentication is disabled when omitted.
+  default-user-id: default        # Used when X-Bub-User-ID is omitted.
   request-timeout-seconds: 300
   workspace-root: ~/.bub/http-server-workspace
+  artifact-root: ~/.bub/http-server-artifacts
   max-upload-bytes: 33554432
   max-files-per-upload: 8
+  max-artifact-bytes: 67108864
+  max-artifacts-per-response: 20
 ```
 
 ```bash
@@ -31,14 +35,20 @@ HTTP_SERVER_ENABLED=true \
 HTTP_SERVER_HOST=127.0.0.1 \
 HTTP_SERVER_PORT=8080 \
 HTTP_SERVER_API_KEY=change-me \
+HTTP_SERVER_DEFAULT_USER_ID=default \
 HTTP_SERVER_REQUEST_TIMEOUT_SECONDS=300 \
 HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
+HTTP_SERVER_ARTIFACT_ROOT=~/.bub/http-server-artifacts \
 HTTP_SERVER_MAX_UPLOAD_BYTES=33554432 \
 HTTP_SERVER_MAX_FILES_PER_UPLOAD=8 \
+HTTP_SERVER_MAX_ARTIFACT_BYTES=67108864 \
+HTTP_SERVER_MAX_ARTIFACTS_PER_RESPONSE=20 \
 uv run bub gateway --enable-channel http
 ```
 
-## Single-user API
+## API
+
+Pass the user namespace in `X-Bub-User-ID`. Requests without this header use the backward-compatible `default` user. The header affects only session, Tape, and workspace isolation; the configured API key remains the single server administrator key.
 
 ### Health
 
@@ -60,6 +70,7 @@ curl http://127.0.0.1:8080/healthz
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/files \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -F 'file=@./notes.txt'
 ```
 
@@ -83,11 +94,21 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/files \
 
 </details>
 
+An uploaded file can be downloaded by its session-scoped file ID:
+
+```bash
+curl http://127.0.0.1:8080/v1/sessions/{session_id}/files/{file_id}/download \
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
+  --output ./file
+```
+
 ### Send a message
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -H 'Content-Type: application/json' \
   -d '{"content":"Summarize the attachment","file_ids":["file_0123456789abcdef0123456789abcdef"],"stream":false}'
 ```
@@ -102,7 +123,8 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   "kind": "normal",
   "tool_calls": [],
   "tool_results": [],
-  "usage": {"total_tokens": 120}
+  "usage": {"total_tokens": 120},
+  "artifacts": []
 }
 ```
 
@@ -113,6 +135,7 @@ curl -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
 ```bash
 curl -N -X POST http://127.0.0.1:8080/v1/sessions/{session_id}/messages \
   -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
   -H 'Content-Type: application/json' \
   -d '{"content":"Hello","stream":true}'
 ```
@@ -125,18 +148,30 @@ data: {"type":"response.started","request_id":"...","session_id":"{session_id}"}
 
 data: {"type":"response.output_text.delta","delta":"Hello"}
 
-data: {"type":"response.completed","request_id":"...","session_id":"{session_id}","content":"Hello ...","kind":"normal","tool_calls":[],"tool_results":[],"usage":{"total_tokens":20},"ok":true}
+data: {"type":"response.completed","request_id":"...","session_id":"{session_id}","content":"Hello ...","kind":"normal","tool_calls":[],"tool_results":[],"usage":{"total_tokens":20},"artifacts":[],"ok":true}
 
 data: [DONE]
 ```
 
 </details>
 
+Generated files intended for the user should be saved under the session workspace's `outputs/` directory. New or changed files are returned as `artifacts` when the request completes; their source files remain in the workspace for later turns to read or modify.
+
+### Download a generated file
+
+```bash
+curl http://127.0.0.1:8080/v1/sessions/{session_id}/artifacts/{artifact_id}/download \
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}' \
+  --output ./artifact
+```
+
 ### Delete a session
 
 ```bash
 curl -X DELETE http://127.0.0.1:8080/v1/sessions/{session_id} \
-  -H 'Authorization: Bearer change-me'
+  -H 'Authorization: Bearer change-me' \
+  -H 'X-Bub-User-ID: {user_id}'
 ```
 
 <details>
@@ -158,17 +193,19 @@ uv run pytest tests/test_http_server.py
 
 The E2E test requires an already-running server on the same filesystem. It:
 
-1. Sends a message to a new session and checks the response.
-2. Uploads the DOCX and XLSX fixtures and verifies their copies in the session workspace.
-3. Continues the session and checks that Bub can list both filenames without reading their contents.
-4. Deletes the session and verifies that its workspace is removed.
+1. Sends a message as Alice and checks the response.
+2. Uploads the DOCX and XLSX fixtures as Alice and verifies their copies in her workspace.
+3. Checks that Bob cannot see Alice's files under the same public session ID.
+4. Checks that Alice can list both filenames from her workspace.
+5. Deletes Alice's session and verifies that only her workspace is removed.
+6. Asks Alice to generate a text artifact in a separate session, then downloads and validates it.
+7. Verifies that Bob cannot download Alice's generated artifact.
 
 ```bash
-RUN_HTTP_SERVER_E2E=1 \
 HTTP_SERVER_E2E_BASE_URL=http://127.0.0.1:8080 \
 HTTP_SERVER_API_KEY=change-me \
 HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
-uv run pytest tests/test_e2e.py -v
+./tests/e2e_script.sh
 ```
 
-Omit `HTTP_SERVER_API_KEY` when authentication is disabled. `HTTP_SERVER_WORKSPACE_ROOT` must match the root used by the running server.
+All variables are optional. Omit `HTTP_SERVER_API_KEY` when authentication is disabled. `HTTP_SERVER_WORKSPACE_ROOT` must match the root used by the running server. Extra arguments are forwarded to pytest.
