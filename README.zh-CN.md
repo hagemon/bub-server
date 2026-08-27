@@ -2,9 +2,24 @@
 
 [English](README.md)
 
-`bub-http-server` 是一个最小化的 HTTP/SSE provider，为每个用户 session 运行拥有独立 Tape 和 workspace 的 Bub。
+一个通过 HTTP/SSE 运行 Bub 并隔离用户 session 的最小化 provider。
 
-## 配置与启动
+## 功能
+
+- 基于 Bub 原生 session 和 Tape 模型提供同步与流式消息接口。
+- 为每个用户、每个 session 提供独立 workspace，并保证同一 session 内串行执行。
+- 提供 session 范围内的文件上传与下载。
+- 将 workspace 的 `outputs/` 目录作为可下载生成文件的来源。
+- 删除 session 时一并清理 workspace、上传文件、artifact 和 Tape。
+- 支持可选的管理员 API key 鉴权。
+
+## 安装
+
+```bash
+uv pip install "git+https://github.com/hagemon/bub-http-server.git"
+```
+
+## 配置
 
 `~/.bub/config.yml`：
 
@@ -22,10 +37,6 @@ http-server:
   max-files-per-upload: 8
   max-artifact-bytes: 67108864
   max-artifacts-per-response: 20
-```
-
-```bash
-uv run bub gateway --enable-channel http
 ```
 
 环境变量会覆盖 YAML 配置：
@@ -46,9 +57,17 @@ HTTP_SERVER_MAX_ARTIFACTS_PER_RESPONSE=20 \
 uv run bub gateway --enable-channel http
 ```
 
-## API
+## 使用
 
-通过 `X-Bub-User-ID` 传递用户命名空间；没有该 Header 时使用兼容原有行为的 `default` 用户。该 Header 只用于隔离 session、Tape 和 workspace，配置的 API key 仍然是服务唯一的管理员 key。
+启用 `http` channel 启动 Bub：
+
+```bash
+uv run bub gateway --enable-channel http
+```
+
+通过 `X-Bub-User-ID` 传递用户命名空间；没有该 Header 时使用 `default-user-id`。该 Header 用于隔离 session、Tape、workspace、上传文件和 artifact；`api-key` 仍然是服务唯一的管理员 key。
+
+## API
 
 ### 健康检查
 
@@ -155,7 +174,7 @@ data: [DONE]
 
 </details>
 
-需要交付给用户的生成文件应保存到 session workspace 的 `outputs/` 目录。请求完成后，新增或修改的文件会作为 `artifacts` 返回；源文件继续保留在 workspace 中，可在后续对话中读取和修改。
+需要交付给用户的生成文件应保存到 `outputs/` 目录。请求完成后，新增或修改的文件会作为 `artifacts` 返回；源文件继续保留在 session workspace 中，可供后续对话使用。
 
 ### 下载生成文件
 
@@ -191,7 +210,7 @@ curl -X DELETE http://127.0.0.1:8080/v1/sessions/{session_id} \
 uv run pytest tests/test_http_server.py
 ```
 
-E2E 测试要求服务已经启动，并且测试进程与服务共享文件系统。测试流程为：
+E2E 测试要求服务已经启动，并且测试进程与服务共享文件系统，覆盖以下流程：
 
 1. 以 Alice 身份向新 session 发送消息并检查响应。
 2. 以 Alice 身份上传 DOCX 和 XLSX fixture，并检查它们已复制到她的 workspace。
@@ -208,4 +227,4 @@ HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
 ./tests/e2e_script.sh
 ```
 
-所有变量均可省略。服务未启用鉴权时可以省略 `HTTP_SERVER_API_KEY`；`HTTP_SERVER_WORKSPACE_ROOT` 必须与运行中的服务保持一致。额外参数会继续传给 pytest。
+所有变量均可省略。服务未启用鉴权时可以省略 `HTTP_SERVER_API_KEY`；`HTTP_SERVER_WORKSPACE_ROOT` 必须与运行中的服务一致。额外参数会继续传给 pytest。

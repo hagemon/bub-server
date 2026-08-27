@@ -2,9 +2,24 @@
 
 [中文](README.zh-CN.md)
 
-`bub-http-server` is a minimal HTTP/SSE provider that runs Bub with an isolated Tape and workspace for each user session.
+A minimal HTTP/SSE provider for running Bub with isolated user sessions.
 
-## Configuration and startup
+## What It Provides
+
+- Synchronous and streaming message APIs backed by Bub's native session and Tape model.
+- Per-user, per-session workspaces with serialized execution inside each session.
+- Session-scoped file uploads and downloads.
+- Downloadable artifacts generated under the workspace's `outputs/` directory.
+- Session deletion with workspace, upload, artifact, and Tape cleanup.
+- Optional administrator API-key authentication.
+
+## Installation
+
+```bash
+uv pip install "git+https://github.com/hagemon/bub-http-server.git"
+```
+
+## Configuration
 
 `~/.bub/config.yml`:
 
@@ -22,10 +37,6 @@ http-server:
   max-files-per-upload: 8
   max-artifact-bytes: 67108864
   max-artifacts-per-response: 20
-```
-
-```bash
-uv run bub gateway --enable-channel http
 ```
 
 Environment variables override the YAML values:
@@ -46,9 +57,17 @@ HTTP_SERVER_MAX_ARTIFACTS_PER_RESPONSE=20 \
 uv run bub gateway --enable-channel http
 ```
 
-## API
+## Usage
 
-Pass the user namespace in `X-Bub-User-ID`. Requests without this header use the backward-compatible `default` user. The header affects only session, Tape, and workspace isolation; the configured API key remains the single server administrator key.
+Start Bub with the `http` channel enabled:
+
+```bash
+uv run bub gateway --enable-channel http
+```
+
+Pass the user namespace in `X-Bub-User-ID`. Requests without this header use `default-user-id`. This header isolates sessions, Tapes, workspaces, uploads, and artifacts; `api-key` remains a single administrator key for the server.
+
+## API
 
 ### Health
 
@@ -155,7 +174,7 @@ data: [DONE]
 
 </details>
 
-Generated files intended for the user should be saved under the session workspace's `outputs/` directory. New or changed files are returned as `artifacts` when the request completes; their source files remain in the workspace for later turns to read or modify.
+Generated files intended for the user should be saved under `outputs/`. New or changed files are returned as `artifacts`; their source files remain in the session workspace for later turns.
 
 ### Download a generated file
 
@@ -191,7 +210,7 @@ Run the unit tests without starting the server:
 uv run pytest tests/test_http_server.py
 ```
 
-The E2E test requires an already-running server on the same filesystem. It:
+The E2E test requires an already-running server on the same filesystem and covers:
 
 1. Sends a message as Alice and checks the response.
 2. Uploads the DOCX and XLSX fixtures as Alice and verifies their copies in her workspace.
@@ -208,4 +227,4 @@ HTTP_SERVER_WORKSPACE_ROOT=~/.bub/http-server-workspace \
 ./tests/e2e_script.sh
 ```
 
-All variables are optional. Omit `HTTP_SERVER_API_KEY` when authentication is disabled. `HTTP_SERVER_WORKSPACE_ROOT` must match the root used by the running server. Extra arguments are forwarded to pytest.
+All variables are optional. Omit `HTTP_SERVER_API_KEY` when authentication is disabled. `HTTP_SERVER_WORKSPACE_ROOT` must match the running server. Extra arguments are forwarded to pytest.
