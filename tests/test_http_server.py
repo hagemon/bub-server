@@ -169,7 +169,7 @@ async def test_healthz_is_public(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_json_request_maps_to_one_native_bub_turn(tmp_path: Path) -> None:
-    client, _, framework, _ = await _client(tmp_path)
+    client, _, framework, workspace = await _client(tmp_path)
     try:
         response = await client.post(
             "/v1/sessions/demo/messages",
@@ -187,7 +187,11 @@ async def test_json_request_maps_to_one_native_bub_turn(tmp_path: Path) -> None:
         }
         assert len(framework.messages) == 1
         assert framework.messages[0].session_id == "http:demo"
-        assert framework.messages[0].context == {}
+        assert framework.messages[0].context == {
+            "_runtime_workspace": str(workspace.session_path(_scope())),
+            "_runtime_workspace_id": "http:demo",
+        }
+        assert framework.messages[0].context_str == ""
     finally:
         await client.close()
 

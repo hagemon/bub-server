@@ -15,6 +15,7 @@ from bub.utils import workspace_from_state
 
 from .artifacts import LocalArtifactRepository
 from .channel import HttpChannel
+from .file_backend import load_file_backend
 from .scope import HttpSessionScope
 from .settings import HttpServerSettings
 from .workspace import HttpWorkspace
@@ -116,5 +117,6 @@ class HttpServerPlugin:
                 settings=self.settings,
                 workspace=self.workspace,
                 artifacts=self.artifacts,
+                file_backend=load_file_backend(self.framework),
             )
         return [self._channel]

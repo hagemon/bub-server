@@ -15,6 +15,10 @@
 
 ## 安装
 
+文件处理默认保持本地实现。可选后端通过 Python 的 `bub_http_server.file_backends` entry point 提供工厂 `factory(framework)`；未启用时返回 `None`。HTTP 不导入具体存储插件，也不需要改 Bub core。后端负责准备 workspace、保存/恢复指定文件以及删除 session 数据；只有一个后端可以同时启用。
+
+启用新版 OpenDAL 后，同样的 HTTP URL 会从配置的数据源读取文件，上传与交付文件保存成功后才返回成功。删除会话同时删除远端文件并清理本地缓存。不启用时仍使用现有 workspace/artifact 目录。接口定义见 `src/bub_http_server/file_backend.py`。
+
 ```bash
 uv pip install "git+https://github.com/hagemon/bub-http-server.git"
 ```

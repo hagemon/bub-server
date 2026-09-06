@@ -15,6 +15,10 @@ A minimal HTTP/SSE provider for running Bub with isolated user sessions.
 
 ## Installation
 
+File handling defaults to existing local repositories. Optional backends are discovered through the `bub_http_server.file_backends` Python entry point (`factory(framework)`, returning `None` when disabled). HTTP does not import backend packages or change Bub core. Only one backend can be enabled. See `src/bub_http_server/file_backend.py` for the protocol.
+
+With the OpenDAL backend enabled, the same HTTP download URLs read the configured data source. Uploads and immutable deliveries persist before success; session deletion removes remote files and local cache. Without it, existing local workspace/artifact behavior remains.
+
 ```bash
 uv pip install "git+https://github.com/hagemon/bub-http-server.git"
 ```

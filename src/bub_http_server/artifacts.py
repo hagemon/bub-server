@@ -141,10 +141,12 @@ class LocalArtifactRepository:
         if path.exists():
             shutil.rmtree(path)
 
-    def _session_path(self, scope: HttpSessionScope) -> Path:
+    def session_path(self, scope: HttpSessionScope) -> Path:
         if scope.user_key:
             return self.root / scope.user_key / scope.session_id
         return self.root / scope.session_id
+
+    _session_path = session_path
 
 
 def _is_hidden(path: Path) -> bool:

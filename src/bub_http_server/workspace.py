@@ -83,7 +83,9 @@ class HttpWorkspace:
         metadata_path.write_text(json.dumps(asdict(stored), ensure_ascii=False), encoding="utf-8")
         return stored
 
-    def get_files(self, scope: HttpSessionScope, file_ids: list[str]) -> list[StoredFile]:
+    def get_files(
+        self, scope: HttpSessionScope, file_ids: list[str], *, require_content: bool = True
+    ) -> list[StoredFile]:
         session_path = self.session_path(scope)
         files: list[StoredFile] = []
         for file_id in file_ids:
@@ -103,7 +105,7 @@ class HttpWorkspace:
                 or not isinstance(stored.mime_type, str)
                 or not isinstance(stored.size, int)
                 or stored.size < 0
-                or not (session_path / expected_path).is_file()
+                or (require_content and not (session_path / expected_path).is_file())
             ):
                 raise FileNotFoundInSession(file_id)
             files.append(stored)

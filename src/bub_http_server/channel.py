@@ -22,7 +22,14 @@ from bub.streaming import StreamEvent
 from bub.turn import TurnResult
 from loguru import logger
 
-from .artifacts import ArtifactNotFound, LocalArtifactRepository, OutputFileState, PublishedArtifact
+from .artifacts import (
+    ARTIFACT_ID_PATTERN,
+    ArtifactNotFound,
+    LocalArtifactRepository,
+    OutputFileState,
+    PublishedArtifact,
+)
+from .file_backend import FileBackend, LocalFileBackend
 from .scope import (
     DEFAULT_USER_ID,
     USER_ID_HEADER,
@@ -32,7 +39,7 @@ from .scope import (
     validate_session_id,
 )
 from .settings import HttpServerSettings
-from .workspace import FileNotFoundInSession, HttpWorkspace, StoredFile
+from .workspace import FILE_ID_PATTERN, FileNotFoundInSession, HttpWorkspace, StoredFile
 
 if TYPE_CHECKING:
     from bub.framework import BubFramework
@@ -84,6 +91,7 @@ class HttpChannel(Channel):
         settings: HttpServerSettings,
         workspace: HttpWorkspace,
         artifacts: LocalArtifactRepository,
+        file_backend: FileBackend | None = None,
     ) -> None:
         # HTTP requests need to await their own TurnResult, so they invoke Bub's
         # public turn API directly instead of entering ChannelManager's async inbox.
@@ -92,6 +100,7 @@ class HttpChannel(Channel):
         self._settings = settings
         self._workspace = workspace
         self._artifacts = artifacts
+        self._file_backend = file_backend or LocalFileBackend()
         self._pending_requests: dict[str, PendingRequest] = {}
         self._session_locks = SessionLocks()
         self._runner: web.AppRunner | None = None
@@ -196,6 +205,14 @@ class HttpChannel(Channel):
         file_ids = _file_ids(payload)
         stream = _optional_bool(payload, "stream")
         async with self._session_locks.acquire(scope.native_session_id):
+            for file_id in file_ids:
+                if not FILE_ID_PATTERN.fullmatch(file_id):
+                    raise web.HTTPNotFound(text="File not found in session")
+            await self._file_backend.prepare(
+                scope.native_session_id,
+                self._workspace.session_path(scope),
+                [f"attachments/{file_id}/" for file_id in file_ids],
+            )
             files = self._resolve_files(scope, file_ids)
             inbound = _inbound_message(scope, _content_with_files(content, files))
             inbound.media = _image_media(files, self._workspace.session_path(scope))
@@ -210,6 +227,7 @@ class HttpChannel(Channel):
             raise web.HTTPUnsupportedMediaType(text="Expected multipart/form-data")
 
         async with self._session_locks.acquire(scope.native_session_id):
+            await self._file_backend.prepare(scope.native_session_id, self._workspace.session_path(scope), [])
             try:
                 reader = await request.multipart()
             except ValueError as exc:
@@ -266,6 +284,12 @@ class HttpChannel(Channel):
                 for incoming in incoming_paths:
                     incoming.unlink(missing_ok=True)
 
+            await self._file_backend.put_files(
+                scope.native_session_id,
+                "workspace",
+                self._workspace.session_path(scope),
+                [path for item in uploaded for path in [item.path, f"attachments/{item.file_id}/metadata.json"]],
+            )
             return web.json_response(
                 {
                     "session_id": scope.session_id,
@@ -276,38 +300,62 @@ class HttpChannel(Channel):
 
     async def _download_file(self, request: web.Request) -> web.StreamResponse:
         scope = _request_scope(request, self._settings.default_user_id)
-        files = self._resolve_files(scope, [request.match_info["file_id"]])
-        stored = files[0]
-        return web.FileResponse(
-            self._workspace.session_path(scope) / stored.path,
-            headers={
-                "Content-Type": stored.mime_type,
-                "Content-Disposition": _content_disposition(stored.filename),
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        file_id = request.match_info["file_id"]
+        if not FILE_ID_PATTERN.fullmatch(file_id):
+            raise web.HTTPNotFound(text="File not found in session")
+        async with self._session_locks.acquire(scope.native_session_id):
+            root = self._workspace.session_path(scope)
+            try:
+                await self._file_backend.restore_files(
+                    scope.native_session_id, "workspace", root, [f"attachments/{file_id}/metadata.json"]
+                )
+                stored = self._workspace.get_files(scope, [file_id], require_content=False)[0]
+                await self._file_backend.restore_files(scope.native_session_id, "workspace", root, [stored.path])
+                self._resolve_files(scope, [file_id])
+            except FileNotFoundError as exc:
+                raise web.HTTPNotFound(text="File not found in session") from exc
+            response = web.FileResponse(
+                root / stored.path,
+                headers={
+                    "Content-Type": stored.mime_type,
+                    "Content-Disposition": _content_disposition(stored.filename),
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+            return response
 
     async def _download_artifact(self, request: web.Request) -> web.StreamResponse:
         scope = _request_scope(request, self._settings.default_user_id)
-        try:
-            artifact = self._artifacts.get(scope, request.match_info["artifact_id"])
-        except ArtifactNotFound as exc:
-            raise web.HTTPNotFound(text="Artifact not found in session") from exc
-
-        return web.FileResponse(
-            artifact.content_path,
-            headers={
-                "Content-Type": artifact.metadata.mime_type,
-                "Content-Disposition": _content_disposition(artifact.metadata.name),
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        artifact_id = request.match_info["artifact_id"]
+        if not ARTIFACT_ID_PATTERN.fullmatch(artifact_id):
+            raise web.HTTPNotFound(text="Artifact not found in session")
+        async with self._session_locks.acquire(scope.native_session_id):
+            try:
+                await self._file_backend.restore_files(
+                    scope.native_session_id,
+                    "artifacts",
+                    self._artifacts.session_path(scope),
+                    [f"{artifact_id}/content", f"{artifact_id}/metadata.json"],
+                )
+                artifact = self._artifacts.get(scope, artifact_id)
+            except (ArtifactNotFound, FileNotFoundError) as exc:
+                raise web.HTTPNotFound(text="Artifact not found in session") from exc
+            response = web.FileResponse(
+                artifact.content_path,
+                headers={
+                    "Content-Type": artifact.metadata.mime_type,
+                    "Content-Disposition": _content_disposition(artifact.metadata.name),
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+            return response
 
     async def _reset_session(self, request: web.Request) -> web.Response:
         scope = _request_scope(request, self._settings.default_user_id)
         async with self._session_locks.acquire(scope.native_session_id):
             await self._run_json_turn(_inbound_message(scope, ",quit"))
             await self._run_json_turn(_inbound_message(scope, ",tape.reset"))
+            await self._file_backend.delete_session(scope.native_session_id)
             self._workspace.delete_session(scope)
             self._artifacts.delete_session(scope)
         return web.json_response({"session_id": scope.session_id, "deleted": True})
@@ -325,7 +373,7 @@ class HttpChannel(Channel):
         output_snapshot: dict[str, OutputFileState],
     ) -> web.Response:
         result, pending = await self._run_json_turn(inbound)
-        pending.artifacts = self._publish_outputs(scope, output_snapshot)
+        pending.artifacts = await self._publish_outputs(scope, output_snapshot)
         return web.json_response(_result_payload(inbound, result, pending))
 
     async def _run_json_turn(self, inbound: ChannelMessage) -> tuple[TurnResult, PendingRequest]:
@@ -381,7 +429,7 @@ class HttpChannel(Channel):
                 await self._write_sse(response, payload)
 
             result = await task
-            pending.artifacts = self._publish_outputs(scope, output_snapshot)
+            pending.artifacts = await self._publish_outputs(scope, output_snapshot)
             await self._write_sse(response, _completed_payload(inbound, result, pending))
         except ConnectionResetError:
             logger.info("http_server.client disconnected session_id={}", inbound.session_id)
@@ -404,18 +452,29 @@ class HttpChannel(Channel):
             await self._write_done(response)
         return response
 
-    def _publish_outputs(
+    async def _publish_outputs(
         self,
         scope: HttpSessionScope,
         output_snapshot: dict[str, OutputFileState],
     ) -> list[PublishedArtifact]:
-        return self._artifacts.publish_changes(
+        published = self._artifacts.publish_changes(
             scope,
             self._workspace.session_path(scope),
             output_snapshot,
             max_files=self._settings.max_artifacts_per_response,
             max_bytes=self._settings.max_artifact_bytes,
         )
+        await self._file_backend.put_files(
+            scope.native_session_id,
+            "artifacts",
+            self._artifacts.session_path(scope),
+            [
+                path
+                for item in published
+                for path in [f"{item.artifact_id}/content", f"{item.artifact_id}/metadata.json"]
+            ],
+        )
+        return published
 
     async def _run_turn_and_signal(
         self,
@@ -428,6 +487,9 @@ class HttpChannel(Channel):
             await queue.put(None)
 
     async def _run_turn(self, inbound: ChannelMessage) -> TurnResult:
+        scope = HttpSessionScope.from_native_session_id(inbound.session_id)
+        inbound.context["_runtime_workspace"] = str(self._workspace.session_path(scope))
+        inbound.context["_runtime_workspace_id"] = scope.native_session_id
         return await asyncio.wait_for(
             self._framework.process_inbound(inbound, stream_output=True),
             timeout=self._settings.request_timeout_seconds,
